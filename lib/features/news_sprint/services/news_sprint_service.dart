@@ -104,28 +104,43 @@ class NewsSprintService {
     return results.whereType<NewsQuizQuestion>().toList();
   }
 
+  /// Pulls the JSON object out of a model reply, tolerating ```json fences
+  /// or stray text around it.
+  String _extractJson(String raw) {
+    final start = raw.indexOf('{');
+    final end = raw.lastIndexOf('}');
+    if (start == -1 || end == -1 || end <= start) {
+      throw const FormatException('No JSON object found in model reply');
+    }
+    return raw.substring(start, end + 1);
+  }
+
   Future<NewsQuizQuestion?> _generateQuestionForArticle(NewsArticle article) async {
+    final sw = Stopwatch()..start();
+    final tag = article.title.length > 50
+        ? '${article.title.substring(0, 50)}...'
+        : article.title;
+
     try {
-      final prompt = '''
-You are a quiz generator. Given this news summary, generate ONE multiple choice question to test comprehension.
-
-Article title: ${article.title}
-Summary: ${article.summary}
-
-Respond ONLY with valid JSON in exactly this format, no markdown, no explanation:
-{
-  "question": "A specific factual question about this news story",
-  "options": ["correct answer", "wrong answer 2", "wrong answer 3", "wrong answer 4"],
-  "correct_index": 0,
-  "explanation": "One sentence explaining why the answer is correct"
-}
+      const systemPrompt = '''
+You write multiple-choice questions for a daily news quiz. The goal is to test whether someone actually read the news item, not whether they can guess from the headline.
 
 Rules:
-- Question must be answerable from the summary alone
-- All 4 options must be plausible (not obviously wrong)
-- correct_index is always 0 in your response (we will shuffle)
-- Keep options concise (under 12 words each)
+1. The question must be answerable ONLY from the summary text. Someone who saw just the headline must not be able to answer it.
+2. Test a specific detail from the summary: a figure, date or deadline, a named person, organisation or place, a cause or reason, a consequence, or a decision taken.
+3. Never ask what the story is "about" or its "main topic", and never ask anything the headline already answers.
+4. Use only facts stated in the summary. Do not invent details or rely on outside knowledge.
+5. Word the question so it makes sense on its own, without the headline in view.
+6. Give exactly 4 options. Wrong options must be plausible and the same kind of thing as the correct answer (for example other figures in a similar range, other officials, other agencies) and similar in length. The correct option must not be the longest or most detailed one.
+7. Keep every option under 12 words.
+8. The explanation is ONE sentence pointing to the detail in the summary that settles the answer.
+
+Reply with a single JSON object and nothing else:
+{"question": "...", "options": ["<correct answer>", "<wrong>", "<wrong>", "<wrong>"], "explanation": "..."}
+The correct answer is ALWAYS the first option. The app shuffles the options afterwards.
 ''';
+
+      final userPrompt = 'Headline: ${article.title}\nSummary: ${article.summary}';
 
       final response = await http.post(
         Uri.parse('https://api.groq.com/openai/v1/chat/completions'),
@@ -134,27 +149,45 @@ Rules:
           'Authorization': AppConfig.groqApiKey,
         },
         body: jsonEncode({
-          'model': 'llama-3.3-70b-versatile',
-          'max_tokens': 400,
+          'model': AppConfig.groqModel,
+          'temperature': 0.4,
+          'max_completion_tokens': 2000,
+          'reasoning_effort': 'low',
+          'response_format': {'type': 'json_object'},
           'messages': [
-            {'role': 'user', 'content': prompt}
+            {'role': 'system', 'content': systemPrompt},
+            {'role': 'user', 'content': userPrompt},
           ],
         }),
-      ).timeout(const Duration(seconds: 15));
+      ).timeout(const Duration(seconds: 30));
 
       if (response.statusCode != 200) {
-        print('Groq error: ${response.statusCode} — ${response.body}');
+        print('[NewsQuiz] HTTP ${response.statusCode} for "$tag" '
+            'after ${sw.elapsedMilliseconds}ms: ${response.body}');
         return _fallbackQuestion(article);
       }
 
       final data = jsonDecode(response.body);
-      final text = data['choices'][0]['message']['content'] as String;
-      final parsed = jsonDecode(text.trim()) as Map<String, dynamic>;
+      final choice = data['choices'][0];
+      final finish = choice['finish_reason'];
+      final text = (choice['message']['content'] as String?) ?? '';
+      print('[NewsQuiz] "$tag" ${sw.elapsedMilliseconds}ms '
+          'finish=$finish chars=${text.length}');
+
+      if (text.trim().isEmpty) {
+        print('[NewsQuiz] Empty reply for "$tag" (finish=$finish). '
+            'If finish=length, raise max_completion_tokens.');
+        return _fallbackQuestion(article);
+      }
+
+      final parsed = jsonDecode(_extractJson(text)) as Map<String, dynamic>;
       final options = List<String>.from(parsed['options']);
-      final rng = Random();
+      if (options.length != 4) {
+        throw FormatException('Expected 4 options, got ${options.length}');
+      }
 
       final correctAnswer = options[0];
-      options.shuffle(rng);
+      options.shuffle(Random());
       final correctIdx = options.indexOf(correctAnswer);
 
       return NewsQuizQuestion(
@@ -165,7 +198,7 @@ Rules:
         explanation: parsed['explanation'] as String? ?? '',
       );
     } catch (e) {
-      print('Quiz generation failed for "${article.title}": $e');
+      print('[NewsQuiz] Failed for "$tag" after ${sw.elapsedMilliseconds}ms: $e');
       return _fallbackQuestion(article);
     }
   }

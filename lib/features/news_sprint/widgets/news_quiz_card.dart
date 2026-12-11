@@ -38,7 +38,12 @@ class NewsQuizCard extends StatelessWidget {
             children: [
               _buildHeader(),
               const SizedBox(height: 28),
-              Expanded(child: _buildBody()),
+              Expanded(
+                child: SingleChildScrollView(
+                  physics: const BouncingScrollPhysics(),
+                  child: _buildBody(),
+                ),
+              ),
               if (revealed) _buildNextButton(),
             ],
           ),
