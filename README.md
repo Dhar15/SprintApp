@@ -23,8 +23,8 @@ Sprint is an Android app built with Flutter that gives you two focused learning 
 
 - **Word Sprint** — learn GRE/SAT words per session (configurable) with live dictionary definitions, phonetics, part of speech, and an MCQ quiz at the end
 - **News Sprint** — read real news articles fetched fresh daily, then take an AI-generated comprehension quiz based on the actual content
-- **Word of the Day** — a daily word from my personal Google Sheets vocabulary collection, shown on the home screen every morning with meaning and example. Works offline after first fetch.
-- **GK of the Day** — a daily General Knowledge fact from my personal curated collection, shown on the home screen with category context. Fully offline, no internet needed.
+- **Word of the Day** — a daily word from my personal Google Sheets vocabulary collection, shown on the home screen every morning with meaning and example. Cached for the day once fetched.
+- **GK of the Day** — a daily General Knowledge fact from my personal curated collection, shown on the home screen with category context. Date-specific facts (e.g. national days) appear on their own date; every other day is a random pick. Served from Supabase with a bundled local fallback.
 
 No login. No onboarding. Opens straight to the point.
 
@@ -98,6 +98,7 @@ Create `lib/core/utils/app_config.dart`:
 
 ```dart
 class AppConfig {
+  static const String groqModel       = 'openai/gpt-oss-120b';
   static const String groqApiKey      = 'Bearer gsk_your_key_here';
   static const String newsApiKey      = 'your_newsapi_key_here';
   static const String wordOfDayApiUrl = 'https://script.google.com/macros/s/YOUR_SCRIPT_ID/exec';
@@ -110,6 +111,7 @@ This file is gitignored — never commit it.
 
 **Groq** (AI quiz generation — free, no credit card needed):  
 https://console.groq.com → API Keys → Create key
+Groq retires models from time to time. If every quiz question becomes the generic "main topic" question and the log shows `model_not_found`, change `groqModel`.
 
 **Supabase** (GK of the Day REST API — free tier):  
 https://supabase.com → New project → copy Project URL and anon key
@@ -202,12 +204,12 @@ sprint_app/
 │       │ 
 │       ├── word_of_day/
 │       │   ├── models/word_of_day_model.dart      ← WordOfDayModel
-│       │   ├── services/word_of_day_service.dart  ← Fetch, day cache, offline fallback
+│       │   ├── services/word_of_day_service.dart  ← Fetch, day cache, widget push
 │       │   └── widgets/word_of_day_card.dart      ← Expandable card on home screen
 |       |
 │       ├── gk_card/
 │       │   ├── models/gk_fact_model.dart          ← GkFactModel
-│       │   ├── services/gk_service.dart           ← Supabase GET/PATCH, day-based rotation, widget push, local JSON fallback
+│       │   ├── services/gk_service.dart           ← Supabase GET/PATCH, date-aware daily pick, widget push, local JSON fallback
 │       │   └── widgets/gk_card.dart               ← Expandable GK card, long-press edit sheet with category dropdown
 │
 └── assets/data/
@@ -232,18 +234,19 @@ sprint_app/
 - **Topic filtering:** User-selectable from Settings (Technology, Business, Science, Health, Sports, Entertainment, Politics, or All)
 - **Fallback:** 8 built-in static articles if network fails
 
-### News Quiz — Groq (LLaMA 3.3 70B)
+### News Quiz — Groq (openai/gpt-oss-120b)
 - **Endpoint:** `https://api.groq.com/openai/v1/chat/completions`
 - **Auth:** Free API key from console.groq.com
-- **What it does:** Reads each article and generates a factual comprehension question with 4 plausible options and an explanation
-- **Free tier:** 14,400 requests/day
+- **Model:** set via `AppConfig.groqModel` (replaced `llama-3.3-70b-versatile`, which Groq retired)
+- **What it does:** Reads each article and generates a comprehension question with 4 plausible options and an explanation. The prompt requires a question about a specific detail (figure, name, cause, consequence) that can't be answered from the headline alone
+- **Free tier:** Rate limits vary by model — see console.groq.com for current limits
 
 ### Word of the Day — Google Sheets + Apps Script
 - **Endpoint:** `https://script.google.com/macros/s/YOUR_ID/exec?action=word_of_day`
 - **Auth:** None. Deployed as public Google Apps Script web app.
 - **Returns:** Word, meaning, example sentence, difficulty
 - **Cache:** Day-based — same word all day, refreshes at midnight
-- **Offline:** Falls back to last successfully fetched word if no internet
+- **Offline:** Today's word is cached once fetched. With no cache and no connection, the card is hidden
 - **Setup:** Paste your vocabulary into a Google Sheet (columns: word, meaning, example, difficulty) → Extensions → Apps Script → deploy as web app
 
 ### GK of the Day — Supabase REST API
@@ -251,7 +254,8 @@ sprint_app/
 - **Auth:** Supabase anon key (public read). Service role key for writes — never put in app.
 - **Returns:** Array of GK facts with id, category, and fact fields
 - **Categories:** positions, history, science, sports, organisations, schemes, dates, currency, indexes, discoverers, geography, politics, authors, miscellaneous
-- **Cache:** Day-based — same fact all day, rotates daily based on day-of-year index
+- **Selection:** A `dates` fact that starts with a calendar date (e.g. "July 22 - National Flag Day") is shown only on that date. Otherwise a random fact from the rest of the pool, seeded by today's date so the app, widget and background task always agree
+- **Cache:** Day-based — same fact all day
 - **Fallback:** Local `gk_facts.json` asset if Supabase is unreachable
 - **Widget:** Pushes to Android home screen GK of the Day widget via home_widget package
 - **Edit:** Long press (mobile) or right-click (desktop) the GK card to edit any fact or its category directly from the app — sends a PATCH to Supabase
@@ -290,6 +294,7 @@ Session start
   │
   ├─ After last article → Groq generates quiz questions in parallel:
   │     For each article: send title + summary → receive question + 4 options + explanation
+  │     (prompt asks about a specific detail, never something the headline answers)
   │
   └─ Summary: articles read + quiz score
 ```
@@ -309,7 +314,7 @@ App open / Background task fires (daily, ~24hr interval)
         ├─ Collapsed: word + meaning (2 lines)
         └─ Expanded: full meaning + example sentence
 
-Word rotates daily. After first successful fetch, works fully offline.
+Word rotates daily. Once fetched, today's word is cached; with no cache and no connection the card is hidden.
 ```
 
 ## Setting Up Word of the Day
@@ -334,6 +339,7 @@ Word rotates daily. After first successful fetch, works fully offline.
 6. Copy the deployment URL and paste it into `app_config.dart` as `wordOfDayApiUrl`
 
 7. Test in browser: `YOUR_URL?action=word_of_day` — should return JSON with a word
+**Adding or editing words:** edit the Google Sheet directly. No redeploy is needed, but keep the header row and the tab name that matches `SHEET_NAME` in the script (default `Sheet1`). Today's word is cached, so edits show from the next day, and adding or removing rows shifts the upcoming rotation.
 
 Available actions:
 - `?action=word_of_day` — today's word (consistent all day)
@@ -350,7 +356,11 @@ App open / Background task fires
   ├─ Otherwise: GET Supabase gk_facts table (active facts, ordered by id)
   │     └─ If Supabase unreachable → fall back to local gk_facts.json asset
   │
-  ├─ Pick fact by day-of-year index — same fact shown all day
+  ├─ Pick today's fact:
+  │     ├─ A `dates` fact starting with today's date (e.g. "July 22 - ...")? → show it
+  │     └─ Otherwise → random fact from the general pool (date-keyed facts for
+  │           other days excluded), seeded by today's date so the app, widget
+  │           and background task all agree
   │
   ├─ Cache today's index to SharedPreferences
   │
@@ -388,6 +398,7 @@ create policy "Public read"
 ```
 
 3. Import your facts via the Supabase Table Editor (CSV import) or SQL insert
+**Date-specific facts:** for a `dates` fact to appear only on its own day, start the text with the date, e.g. `July 22 - National Flag Day ...`. Full or abbreviated month names work ("Sep 5", "22 July"). A `dates` fact that doesn't start with a date is treated as a normal fact.
 
 4. Copy your **Project URL** and **anon key** from Project Settings → API and add them to `app_config.dart`
 
@@ -426,7 +437,7 @@ News cache invalidates automatically when topic is changed.
 
 ## Streak & Calendar
 
-Tap the streak chip (🔥 Day N) on the home screen to open a 3-month scrollable calendar. Days you opened the app are marked with 🔥. Today is marked with ⭕. Streak resets if you miss a day.
+Tap the streak chip (🔥 Day N) on the home screen to open a 3-month scrollable calendar. Days you completed a Word Sprint or News Sprint session are marked with 🔥. Today is marked with ⭕. Streak resets if you miss a day.
 
 ---
 
@@ -462,7 +473,7 @@ Both widgets auto-refresh daily via a background task (Workmanager). For reliabl
 | Words show "No definition available" | Check internet. After first fetch cached and works offline. |
 | News not loading | Check NewsAPI key in `app_config.dart`. Falls back to static articles if invalid. |
 | Seeing old/wrong news after topic change | Add `clearNewsCache()` call once in provider, hot restart, then remove it |
-| Quiz shows fallback questions | Check Groq key has `Bearer ` prefix: `'Bearer gsk_...'` |
+| Quiz shows fallback questions | Check the Groq key has the `Bearer ` prefix. If the log shows `model_not_found`, Groq retired the model — update `groqModel` in `app_config.dart`. Look for `[NewsQuiz]` log lines: they show HTTP status, timing and `finish_reason` |
 | Fonts look wrong on first run | DM Sans downloads via google_fonts on first launch — needs internet once |
 | GK of the day update fails | Confirm Row Level Security policy allows updates, or use service role key for direct curl edits |
 
@@ -477,7 +488,7 @@ Both widgets auto-refresh daily via a background task (Workmanager). For reliabl
 | Phonetic pronunciation + part of speech | Done |
 | Word definition cache (offline after first use) | Done |
 | NewsAPI integration (fresh daily news) | Done |
-| AI quiz generation via Groq (LLaMA 3.3 70B) | Done |
+| AI quiz generation via Groq (openai/gpt-oss-120b) | Done |
 | Date + topic based news cache | Done |
 | Streak tracking (consecutive days) | Done |
 | Streak calendar (3-month scrollable view) | Done |
